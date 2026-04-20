@@ -4,7 +4,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="Iran Conflict Financial Dashboard", layout="wide")
+st.set_page_config(page_title="Conflict Financial Dashboard", layout="wide")
 
 
 @st.cache_data
