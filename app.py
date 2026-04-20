@@ -138,7 +138,7 @@ def build_geo_layers(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
 
 
 def main() -> None:
-    st.title("Iran Conflict Financial Dashboard (Interactive)")
+    st.title("Iran Conflict Financial Dashboard")
     st.caption("Time-series, correlation, geospatial, event impact, and lag analysis")
 
     df = load_data("iran_conflict_financial_complete_2026.csv")
@@ -166,12 +166,53 @@ def main() -> None:
         if lag_min > lag_max:
             lag_min, lag_max = lag_max, lag_min
 
+        metric_options = [
+            "Brent_Oil_Close",
+            "SP500_Stock_Close",
+            "Gold_Close",
+            "Conflict_Intensity_Index",
+            "Daily_Attacks",
+            "Inflation_Pressure_Idx",
+            "Estimated_CO2_Tonnes",
+            "Market_Volatility_Measure",
+            "Environmental_Impact_Score",
+        ]
+        selected_metrics = st.multiselect(
+            "Metrics for Trend Explorer",
+            options=metric_options,
+            default=["Brent_Oil_Close", "SP500_Stock_Close", "Conflict_Intensity_Index"],
+        )
+        rolling_window = st.slider("Smoothing Window (days)", 1, 14, 3)
+        normalize_series = st.toggle("Normalize selected metrics (0-1)", value=False)
+        show_event_overlays = st.toggle("Overlay event markers", value=True)
+
     dff = df[(df["Date"].dt.date >= start_date) & (df["Date"].dt.date <= end_date)].copy()
 
-    st.subheader("Dataset Snapshot")
-    st.dataframe(dff.tail(8), use_container_width=True)
+    if dff.empty:
+        st.warning("No rows available for the selected date range.")
+        return
 
-    tab_a, tab_b, tab_c, tab_d, tab_e, tab_f = st.tabs(
+    latest = dff.iloc[-1]
+    prev = dff.iloc[-2] if len(dff) > 1 else dff.iloc[-1]
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Brent Oil", f"{latest['Brent_Oil_Close']:.2f}", f"{latest['Brent_Oil_Close'] - prev['Brent_Oil_Close']:.2f}")
+    k2.metric("S&P 500", f"{latest['SP500_Stock_Close']:.2f}", f"{latest['SP500_Stock_Close'] - prev['SP500_Stock_Close']:.2f}")
+    k3.metric(
+        "Conflict Intensity",
+        f"{latest['Conflict_Intensity_Index']:.2f}",
+        f"{latest['Conflict_Intensity_Index'] - prev['Conflict_Intensity_Index']:.2f}",
+    )
+    k4.metric(
+        "CO2 Estimate",
+        f"{latest['Estimated_CO2_Tonnes']:.0f}",
+        f"{latest['Estimated_CO2_Tonnes'] - prev['Estimated_CO2_Tonnes']:.0f}",
+    )
+
+    st.subheader("Dataset Snapshot")
+    st.dataframe(dff.tail(8), width="stretch")
+
+    tab_a, tab_b, tab_c, tab_d, tab_e, tab_f, tab_g = st.tabs(
         [
             "A. Time-Series Correlation",
             "B. Multi-Axis",
@@ -179,16 +220,51 @@ def main() -> None:
             "D. Correlation Heatmap",
             "E. Event Impact",
             "F. Causal / Lag",
+            "G. Interactive Explorer",
         ]
     )
 
     with tab_a:
+        st.markdown("### Dynamic Trend Explorer")
+        if not selected_metrics:
+            st.info("Select at least one metric from the sidebar to render the trend explorer.")
+        else:
+            trend_fig = go.Figure()
+            for metric in selected_metrics:
+                series = dff[metric].copy()
+                if normalize_series:
+                    denom = series.max() - series.min()
+                    if pd.notna(denom) and denom != 0:
+                        series = (series - series.min()) / denom
+                if rolling_window > 1:
+                    series = series.rolling(rolling_window, min_periods=1).mean()
+
+                trend_fig.add_trace(
+                    go.Scatter(
+                        x=dff["Date"],
+                        y=series,
+                        mode="lines",
+                        name=metric,
+                        hovertemplate="%{x|%Y-%m-%d}<br>%{y:.3f}<extra>" + metric + "</extra>",
+                    )
+                )
+
+            trend_fig.update_layout(
+                height=420,
+                hovermode="x unified",
+                yaxis_title="Normalized" if normalize_series else "Value",
+            )
+            if show_event_overlays:
+                y_ref = 1 if normalize_series else np.nanmax(dff[selected_metrics].to_numpy())
+                trend_fig = add_event_annotations(trend_fig, event_df, y_ref if pd.notna(y_ref) else 1)
+            st.plotly_chart(trend_fig, width="stretch")
+
         st.markdown("### Oil prices vs Stock market")
         fig1 = go.Figure()
         fig1.add_trace(go.Scatter(x=dff["Date"], y=dff["Brent_Oil_Close"], mode="lines+markers", name="Brent Oil"))
         fig1.add_trace(go.Scatter(x=dff["Date"], y=dff["SP500_Stock_Close"], mode="lines+markers", name="Stock Index"))
         fig1.update_layout(height=420, hovermode="x unified")
-        st.plotly_chart(fig1, use_container_width=True)
+        st.plotly_chart(fig1, width="stretch")
         corr_os = dff["Brent_Oil_Close"].corr(dff["SP500_Stock_Close"])
         st.metric("Oil-Stock Correlation", f"{corr_os:.3f}" if pd.notna(corr_os) else "N/A")
 
@@ -204,7 +280,7 @@ def main() -> None:
         )
         fig2.add_trace(go.Scatter(x=dff["Date"], y=dff["Brent_Oil_Close"], mode="lines+markers", name="Brent Oil"))
         fig2.update_layout(height=420, hovermode="x unified")
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
         corr_co = dff["Conflict_Intensity_Index"].corr(dff["Brent_Oil_Close"])
         st.metric("Conflict-Oil Correlation", f"{corr_co:.3f}" if pd.notna(corr_co) else "N/A")
 
@@ -234,7 +310,7 @@ def main() -> None:
             yaxis=dict(title="Estimated CO2 Tonnes"),
             yaxis2=dict(title="Daily Attacks", overlaying="y", side="right"),
         )
-        st.plotly_chart(fig3, use_container_width=True)
+        st.plotly_chart(fig3, width="stretch")
 
     with tab_b:
         st.markdown("### Multi-Axis Visualization")
@@ -258,7 +334,7 @@ def main() -> None:
             ),
             legend=dict(orientation="h", y=1.12),
         )
-        st.plotly_chart(fig_multi, use_container_width=True)
+        st.plotly_chart(fig_multi, width="stretch")
 
     with tab_c:
         st.markdown("### Geospatial Visualization")
@@ -313,35 +389,54 @@ def main() -> None:
             ),
             legend=dict(orientation="h", y=1.02),
         )
-        st.plotly_chart(fig_geo, use_container_width=True)
+        st.plotly_chart(fig_geo, width="stretch")
         st.caption(
             "Map layers use region coordinates and intensity proxies derived from available dataset fields."
         )
 
     with tab_d:
         st.markdown("### Heatmap Correlation Matrix")
-        heatmap_cols = [
+        default_heatmap_cols = [
             "Brent_Oil_Close",
             "SP500_Stock_Close",
             "Gold_Close",
             "Inflation_Pressure_Idx",
             "Estimated_CO2_Tonnes",
         ]
-        corr_df = dff[heatmap_cols].corr()
-
-        fig_heat = px.imshow(
-            corr_df,
-            text_auto=".2f",
-            color_continuous_scale="RdBu_r",
-            zmin=-1,
-            zmax=1,
-            aspect="auto",
+        heatmap_cols = st.multiselect(
+            "Select variables for correlation heatmap",
+            options=metric_options,
+            default=default_heatmap_cols,
         )
-        fig_heat.update_layout(height=480)
-        st.plotly_chart(fig_heat, use_container_width=True)
+
+        if len(heatmap_cols) < 2:
+            st.info("Pick at least two variables to build a heatmap.")
+        else:
+            corr_df = dff[heatmap_cols].corr()
+            fig_heat = px.imshow(
+                corr_df,
+                text_auto=".2f",
+                color_continuous_scale="RdBu_r",
+                zmin=-1,
+                zmax=1,
+                aspect="auto",
+            )
+            fig_heat.update_layout(height=480)
+            st.plotly_chart(fig_heat, width="stretch")
 
     with tab_e:
         st.markdown("### Event Impact Visualization")
+
+        if event_df.empty:
+            filtered_events = event_df
+            st.info("No proxy events detected in current dataset.")
+        else:
+            selected_event_types = st.multiselect(
+                "Event types",
+                options=sorted(event_df["Event"].unique().tolist()),
+                default=sorted(event_df["Event"].unique().tolist()),
+            )
+            filtered_events = event_df[event_df["Event"].isin(selected_event_types)]
 
         fig_event = go.Figure()
         fig_event.add_trace(go.Scatter(x=dff["Date"], y=dff["Brent_Oil_Close"], mode="lines+markers", name="Brent Oil"))
@@ -362,10 +457,43 @@ def main() -> None:
         )
 
         y_ref = np.nanmax(dff["Brent_Oil_Close"].values) if dff["Brent_Oil_Close"].notna().any() else 1
-        fig_event = add_event_annotations(fig_event, event_df, y_ref)
-        st.plotly_chart(fig_event, use_container_width=True)
+        fig_event = add_event_annotations(fig_event, filtered_events, y_ref)
+        st.plotly_chart(fig_event, width="stretch")
 
-        st.dataframe(event_df, use_container_width=True)
+        st.dataframe(filtered_events, width="stretch")
+
+        if not filtered_events.empty:
+            impact_window = st.slider("Impact window around event (days)", 1, 14, 5)
+            impact_rows = []
+            for _, row in filtered_events.iterrows():
+                event_date = row["Date"]
+                before_mean = dff[
+                    (dff["Date"] < event_date) & (dff["Date"] >= event_date - pd.Timedelta(days=impact_window))
+                ]["Brent_Oil_Close"].mean()
+                after_mean = dff[
+                    (dff["Date"] > event_date) & (dff["Date"] <= event_date + pd.Timedelta(days=impact_window))
+                ]["Brent_Oil_Close"].mean()
+                impact_rows.append(
+                    {
+                        "Date": event_date,
+                        "Event": row["Event"],
+                        "Before": before_mean,
+                        "After": after_mean,
+                        "Change": after_mean - before_mean,
+                    }
+                )
+
+            impact_df = pd.DataFrame(impact_rows)
+            if not impact_df.empty:
+                impact_fig = px.bar(
+                    impact_df,
+                    x="Date",
+                    y="Change",
+                    color="Event",
+                    hover_data=["Before", "After"],
+                    title="Brent Oil mean change after selected events",
+                )
+                st.plotly_chart(impact_fig, width="stretch")
 
     with tab_f:
         st.markdown("### Causal / Lag Analysis")
@@ -381,7 +509,7 @@ def main() -> None:
             go.Bar(x=lag_corr_os_window["Lag_Days"], y=lag_corr_os_window["Correlation"], name="Lag Corr")
         )
         fig_lag_os.update_layout(height=400, xaxis_title="Lag (days)", yaxis_title="Correlation")
-        st.plotly_chart(fig_lag_os, use_container_width=True)
+        st.plotly_chart(fig_lag_os, width="stretch")
 
         # Visual lag plot for 3-5 day range
         cols = st.columns(3)
@@ -396,7 +524,7 @@ def main() -> None:
                     title=f"Lag {lag} days",
                     trendline="ols",
                 )
-                st.plotly_chart(scat, use_container_width=True)
+                st.plotly_chart(scat, width="stretch")
 
         st.markdown("#### Conflict -> Inflation (long-term)")
         lag_corr_ci = compute_lag_corr(dff, "Conflict_Intensity_Index", "Inflation_Pressure_Idx", max_lag=20)
@@ -405,7 +533,7 @@ def main() -> None:
             go.Scatter(x=lag_corr_ci["Lag_Days"], y=lag_corr_ci["Correlation"], mode="lines+markers", name="Lag Corr")
         )
         fig_lag_ci.update_layout(height=400, xaxis_title="Lag (days)", yaxis_title="Correlation")
-        st.plotly_chart(fig_lag_ci, use_container_width=True)
+        st.plotly_chart(fig_lag_ci, width="stretch")
 
         best_oil_stock = lag_corr_os.loc[lag_corr_os["Correlation"].abs().idxmax()]
         best_conf_inf = lag_corr_ci.loc[lag_corr_ci["Correlation"].abs().idxmax()]
@@ -421,6 +549,49 @@ def main() -> None:
             f"{int(best_conf_inf['Lag_Days'])} days",
             f"corr={best_conf_inf['Correlation']:.3f}",
         )
+
+    with tab_g:
+        st.markdown("### Custom Variable Explorer")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            x_metric = st.selectbox("X-axis", metric_options, index=0)
+        with c2:
+            y_metric = st.selectbox("Y-axis", metric_options, index=1)
+        with c3:
+            size_metric = st.selectbox("Bubble Size", metric_options, index=3)
+
+        show_trendline = st.checkbox("Show trendline", value=True)
+
+        scatter_cols = ["Date", x_metric, y_metric, size_metric, "Conflict_Intensity_Index"]
+        scatter_cols = list(dict.fromkeys(scatter_cols))
+        scatter_df = dff[scatter_cols].dropna().copy()
+
+        if scatter_df.empty:
+            st.info("No valid rows available for selected variables.")
+        else:
+            ci_rank = scatter_df["Conflict_Intensity_Index"].rank(method="first", pct=True)
+            scatter_df["Conflict_Regime"] = pd.cut(
+                ci_rank,
+                bins=[0, 1 / 3, 2 / 3, 1],
+                labels=["Low", "Medium", "High"],
+                include_lowest=True,
+            )
+
+            scatter_fig = px.scatter(
+                scatter_df,
+                x=x_metric,
+                y=y_metric,
+                size=size_metric,
+                color="Conflict_Regime",
+                hover_data=["Date"],
+                trendline="ols" if show_trendline else None,
+                title=f"{y_metric} vs {x_metric} (bubble size: {size_metric})",
+            )
+            scatter_fig.update_layout(height=520)
+            st.plotly_chart(scatter_fig, width="stretch")
+
+            corr_val = scatter_df[x_metric].corr(scatter_df[y_metric])
+            st.metric("Pearson correlation", f"{corr_val:.3f}" if pd.notna(corr_val) else "N/A")
 
 
 if __name__ == "__main__":
