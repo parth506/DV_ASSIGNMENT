@@ -212,7 +212,7 @@ def main() -> None:
     st.subheader("Dataset Snapshot")
     st.dataframe(dff.tail(8), width="stretch")
 
-    tab_a, tab_b, tab_c, tab_d, tab_e, tab_f, tab_g = st.tabs(
+    tab_a, tab_b, tab_c, tab_d, tab_e, tab_f, tab_g, tab_h, tab_i = st.tabs(
         [
             "A. Time-Series Correlation",
             "B. Multi-Axis",
@@ -221,6 +221,8 @@ def main() -> None:
             "E. Event Impact",
             "F. Causal / Lag",
             "G. Interactive Explorer",
+            "H. Distribution & Regime",
+            "I. Pattern & Risk",
         ]
     )
 
@@ -592,6 +594,155 @@ def main() -> None:
 
             corr_val = scatter_df[x_metric].corr(scatter_df[y_metric])
             st.metric("Pearson correlation", f"{corr_val:.3f}" if pd.notna(corr_val) else "N/A")
+
+    with tab_h:
+        st.markdown("### Distribution Analysis")
+        dist_col1, dist_col2 = st.columns(2)
+        with dist_col1:
+            dist_metric = st.selectbox(
+                "Metric for distribution",
+                metric_options,
+                index=0,
+                key="dist_metric",
+            )
+        with dist_col2:
+            dist_bins = st.slider("Histogram bins", 10, 80, 30, key="dist_bins")
+
+        hist_fig = px.histogram(
+            dff,
+            x=dist_metric,
+            nbins=dist_bins,
+            marginal="box",
+            title=f"Distribution of {dist_metric}",
+        )
+        hist_fig.update_layout(height=420)
+        st.plotly_chart(hist_fig, width="stretch")
+
+        st.markdown("### Regime Comparison")
+        regime_df = dff[[dist_metric, "Conflict_Intensity_Index"]].dropna().copy()
+        if regime_df.empty:
+            st.info("Not enough data for regime comparison.")
+        else:
+            ci_rank = regime_df["Conflict_Intensity_Index"].rank(method="first", pct=True)
+            regime_df["Conflict_Regime"] = pd.cut(
+                ci_rank,
+                bins=[0, 1 / 3, 2 / 3, 1],
+                labels=["Low", "Medium", "High"],
+                include_lowest=True,
+            )
+            box_fig = px.box(
+                regime_df,
+                x="Conflict_Regime",
+                y=dist_metric,
+                color="Conflict_Regime",
+                points="all",
+                title=f"{dist_metric} across conflict regimes",
+            )
+            box_fig.update_layout(height=420)
+            st.plotly_chart(box_fig, width="stretch")
+
+        st.markdown("### Scatter Matrix")
+        matrix_metrics = st.multiselect(
+            "Choose 2-4 metrics",
+            options=metric_options,
+            default=["Brent_Oil_Close", "SP500_Stock_Close", "Conflict_Intensity_Index", "Inflation_Pressure_Idx"],
+            key="matrix_metrics",
+        )
+        if len(matrix_metrics) < 2:
+            st.info("Pick at least two metrics for scatter-matrix view.")
+        else:
+            matrix_df = dff[matrix_metrics].dropna()
+            if matrix_df.empty:
+                st.info("No overlapping rows for selected matrix metrics.")
+            else:
+                matrix_fig = px.scatter_matrix(
+                    matrix_df,
+                    dimensions=matrix_metrics[:4],
+                    title="Pairwise relationships",
+                )
+                matrix_fig.update_traces(diagonal_visible=False, showupperhalf=False)
+                matrix_fig.update_layout(height=640)
+                st.plotly_chart(matrix_fig, width="stretch")
+
+    with tab_i:
+        st.markdown("### Calendar Pattern Heatmap")
+        pattern_metric = st.selectbox(
+            "Metric for pattern heatmap",
+            metric_options,
+            index=0,
+            key="pattern_metric",
+        )
+        pattern_df = dff[["Date", pattern_metric]].dropna().copy()
+        if pattern_df.empty:
+            st.info("Not enough data to build calendar pattern heatmap.")
+        else:
+            pattern_df["Month"] = pattern_df["Date"].dt.strftime("%b")
+            pattern_df["Weekday"] = pattern_df["Date"].dt.day_name().str.slice(0, 3)
+            weekday_order = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            month_order = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+            cal_pivot = pattern_df.pivot_table(index="Weekday", columns="Month", values=pattern_metric, aggfunc="mean")
+            cal_pivot = cal_pivot.reindex(index=weekday_order)
+            cal_pivot = cal_pivot[[m for m in month_order if m in cal_pivot.columns]]
+
+            cal_fig = px.imshow(
+                cal_pivot,
+                aspect="auto",
+                color_continuous_scale="YlOrRd",
+                title=f"Average {pattern_metric} by weekday and month",
+            )
+            cal_fig.update_layout(height=420)
+            st.plotly_chart(cal_fig, width="stretch")
+
+        st.markdown("### Rolling Volatility and Drawdown")
+        risk_col1, risk_col2 = st.columns(2)
+        with risk_col1:
+            risk_metric = st.selectbox(
+                "Metric for risk view",
+                metric_options,
+                index=0,
+                key="risk_metric",
+            )
+        with risk_col2:
+            risk_window = st.slider("Risk rolling window (days)", 3, 30, 10, key="risk_window")
+
+        risk_df = dff[["Date", risk_metric]].dropna().copy()
+        if len(risk_df) < 3:
+            st.info("Need at least 3 points for volatility and drawdown charts.")
+        else:
+            risk_df["Pct_Change"] = risk_df[risk_metric].pct_change()
+            min_periods = max(2, risk_window // 2)
+            risk_df["Rolling_Volatility"] = risk_df["Pct_Change"].rolling(risk_window, min_periods=min_periods).std() * 100
+
+            vol_fig = go.Figure()
+            vol_fig.add_trace(
+                go.Scatter(
+                    x=risk_df["Date"],
+                    y=risk_df["Rolling_Volatility"],
+                    mode="lines",
+                    name="Rolling Volatility (%)",
+                )
+            )
+            vol_fig.update_layout(
+                height=360,
+                title=f"Rolling volatility of {risk_metric}",
+                yaxis_title="Percent",
+                hovermode="x unified",
+            )
+            st.plotly_chart(vol_fig, width="stretch")
+
+            risk_df["Growth_Index"] = (1 + risk_df["Pct_Change"].fillna(0)).cumprod()
+            running_peak = risk_df["Growth_Index"].cummax()
+            risk_df["Drawdown"] = (risk_df["Growth_Index"] / running_peak - 1) * 100
+
+            dd_fig = px.area(
+                risk_df,
+                x="Date",
+                y="Drawdown",
+                title=f"Drawdown profile of {risk_metric}",
+            )
+            dd_fig.update_layout(height=360, yaxis_title="Drawdown (%)")
+            st.plotly_chart(dd_fig, width="stretch")
 
 
 if __name__ == "__main__":
