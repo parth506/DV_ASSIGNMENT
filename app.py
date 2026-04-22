@@ -3,8 +3,12 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
 import streamlit as st
+import requests
+import yfinance as yf
 
 st.set_page_config(page_title="Conflict Financial Dashboard", layout="wide")
+
+YAHOO_CHART_API = "https://query1.finance.yahoo.com/v8/finance/chart"
 
 
 @st.cache_data
@@ -34,6 +38,103 @@ def load_data(file_path: str) -> pd.DataFrame:
 
     df = df.sort_values("Date").reset_index(drop=True)
     return df
+
+
+@st.cache_data(ttl=300)
+def fetch_live_market_data(period: str = "1y", interval: str = "1d") -> pd.DataFrame:
+    ticker_map = {
+        "Brent_Oil_Close": "BZ=F",
+        "Gold_Close": "GC=F",
+        "SP500_Stock_Close": "^GSPC",
+    }
+
+    def _fetch_from_yahoo_http(symbol: str) -> pd.DataFrame:
+        url = f"{YAHOO_CHART_API}/{symbol}"
+        params = {"range": period, "interval": interval}
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+
+        result = payload.get("chart", {}).get("result")
+        if not result:
+            return pd.DataFrame()
+
+        result = result[0]
+        timestamps = result.get("timestamp", [])
+        indicators = result.get("indicators", {}).get("quote", [{}])[0]
+        closes = indicators.get("close", [])
+        if not timestamps or not closes:
+            return pd.DataFrame()
+
+        close_df = pd.DataFrame({"Date": pd.to_datetime(timestamps, unit="s", utc=True), "Close": closes})
+        close_df["Date"] = close_df["Date"].dt.tz_localize(None).dt.normalize()
+        close_df = close_df.dropna(subset=["Close"])
+        return close_df
+
+    series_frames = []
+    for col_name, ticker in ticker_map.items():
+        close_df = pd.DataFrame()
+
+        try:
+            close_df = _fetch_from_yahoo_http(ticker)
+        except requests.RequestException:
+            close_df = pd.DataFrame()
+
+        # Fallback keeps the dashboard resilient if Yahoo HTTP is temporarily blocked.
+        if close_df.empty:
+            data = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
+            if not data.empty and "Close" in data:
+                close_series = data["Close"]
+                if isinstance(close_series, pd.DataFrame):
+                    close_series = close_series.iloc[:, 0]
+
+                close_df = close_series.rename("Close").to_frame().reset_index()
+                close_df["Date"] = pd.to_datetime(close_df["Date"]).dt.tz_localize(None).dt.normalize()
+
+        if close_df.empty:
+            continue
+
+        close_df = close_df.rename(columns={"Close": col_name})[["Date", col_name]]
+        series_frames.append(close_df.set_index("Date"))
+
+    if not series_frames:
+        return pd.DataFrame()
+
+    merged_live = pd.concat(series_frames, axis=1).sort_index().reset_index()
+    return merged_live
+
+
+def merge_live_market_data(base_df: pd.DataFrame, live_df: pd.DataFrame) -> pd.DataFrame:
+    if live_df.empty:
+        return base_df
+
+    merged = base_df.copy()
+    merged["Date"] = pd.to_datetime(merged["Date"]).dt.normalize()
+
+    live = live_df.copy()
+    live["Date"] = pd.to_datetime(live["Date"]).dt.normalize()
+
+    merged = merged.set_index("Date")
+    live = live.set_index("Date")
+
+    live_cols = ["Brent_Oil_Close", "Gold_Close", "SP500_Stock_Close"]
+    for col in live_cols:
+        if col not in merged.columns:
+            merged[col] = np.nan
+
+    # Outer-join style update avoids KeyError when live data has new dates not present in CSV.
+    merged = merged.combine_first(live)
+    for col in live_cols:
+        if col in live.columns:
+            merged[col] = live[col].combine_first(merged[col])
+
+    merged = merged.reset_index().sort_values("Date")
+    merged = merged.drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
+
+    if "Brent_Oil_Close" in merged.columns:
+        merged["Oil_Shock_Indicator"] = merged["Brent_Oil_Close"].pct_change() * 100
+
+    return merged
 
 
 def make_event_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -142,12 +243,21 @@ def main() -> None:
     st.caption("Time-series, correlation, geospatial, event impact, and lag analysis")
 
     df = load_data("iran_conflict_financial_complete_2026.csv")
-    event_df = make_event_table(df)
+    live_data_enabled = False
+    live_data_status = "Historical CSV data"
+    live_data_provider = "None"
+    live_points = 0
 
     min_date = df["Date"].min().date()
     max_date = df["Date"].max().date()
 
     with st.sidebar:
+        st.subheader("Data Source")
+        st.caption(f"Live API endpoint: {YAHOO_CHART_API}/{{symbol}}")
+        use_live_market_data = st.toggle("Use live market API", value=True)
+        if st.button("Refresh live API data"):
+            fetch_live_market_data.clear()
+
         st.header("Filters")
         date_range = st.date_input(
             "Date Range",
@@ -185,6 +295,29 @@ def main() -> None:
         rolling_window = st.slider("Smoothing Window (days)", 1, 14, 3)
         normalize_series = st.toggle("Normalize selected metrics (0-1)", value=False)
         show_event_overlays = st.toggle("Overlay event markers", value=True)
+
+    if use_live_market_data:
+        try:
+            live_df = fetch_live_market_data(period="1y", interval="1d")
+            if live_df.empty:
+                # Retry once after cache clear to recover from transient API/network issues.
+                fetch_live_market_data.clear()
+                live_df = fetch_live_market_data(period="1y", interval="1d")
+
+            if not live_df.empty:
+                df = merge_live_market_data(df, live_df)
+                live_data_enabled = True
+                live_data_provider = "Yahoo Finance API"
+                live_points = len(live_df)
+                live_latest = pd.to_datetime(live_df["Date"]).max()
+                live_data_status = f"Live API active (latest: {live_latest:%Y-%m-%d})"
+            else:
+                live_data_status = "Live API returned no rows after retry; using historical CSV"
+        except Exception as exc:
+            live_data_status = f"Live API unavailable; using historical CSV ({str(exc)[:70]})"
+
+    event_df = make_event_table(df)
+    st.caption(f"Data mode: {live_data_status} | provider: {live_data_provider} | live rows fetched: {live_points}")
 
     dff = df[(df["Date"].dt.date >= start_date) & (df["Date"].dt.date <= end_date)].copy()
 
@@ -339,61 +472,98 @@ def main() -> None:
         st.plotly_chart(fig_multi, width="stretch")
 
     with tab_c:
-        st.markdown("### Geospatial Visualization")
+        st.markdown("### Interactive Globe Visualization")
         conflict_points, route_points, pollution_points = build_geo_layers(dff)
 
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            projection_mode = st.selectbox(
+                "Projection",
+                ["orthographic", "natural earth", "equirectangular"],
+                index=0,
+            )
+        with g2:
+            globe_zoom = st.slider("Globe zoom", 0.8, 2.2, 1.35, 0.05)
+        with g3:
+            rotation_lon = st.slider("Rotate longitude", -180, 180, 56)
+
+        g4, g5 = st.columns(2)
+        with g4:
+            rotation_lat = st.slider("Rotate latitude", -70, 70, 25)
+        with g5:
+            show_country_borders = st.toggle("Show country borders", value=True)
+
+        show_conflict = st.checkbox("Show conflict zones", value=True)
+        show_routes = st.checkbox("Show oil routes", value=True)
+        show_pollution = st.checkbox("Show pollution hotspots", value=True)
+
         fig_geo = go.Figure()
-        fig_geo.add_trace(
-            go.Scattergeo(
-                lat=conflict_points["lat"],
-                lon=conflict_points["lon"],
-                text=conflict_points["Zone"],
-                mode="markers",
-                marker=dict(size=np.clip(conflict_points["Intensity"] / 2, 8, 26), color="crimson", opacity=0.75),
-                name="Conflict Zones",
+        if show_conflict:
+            fig_geo.add_trace(
+                go.Scattergeo(
+                    lat=conflict_points["lat"],
+                    lon=conflict_points["lon"],
+                    text=conflict_points["Zone"],
+                    mode="markers",
+                    marker=dict(size=np.clip(conflict_points["Intensity"] / 2, 8, 26), color="crimson", opacity=0.8),
+                    customdata=conflict_points[["Intensity"]],
+                    hovertemplate="%{text}<br>Intensity: %{customdata[0]:.2f}<extra>Conflict Zone</extra>",
+                    name="Conflict Zones",
+                )
             )
-        )
 
-        fig_geo.add_trace(
-            go.Scattergeo(
-                lat=route_points["lat"],
-                lon=route_points["lon"],
-                text=route_points["Route"],
-                mode="lines+markers",
-                marker=dict(size=6, color="royalblue"),
-                line=dict(width=3, color="royalblue"),
-                name="Oil Routes (Strait of Hormuz)",
+        if show_routes:
+            fig_geo.add_trace(
+                go.Scattergeo(
+                    lat=route_points["lat"],
+                    lon=route_points["lon"],
+                    text=route_points["Route"],
+                    mode="lines+markers",
+                    marker=dict(size=7, color="royalblue"),
+                    line=dict(width=3, color="royalblue"),
+                    hovertemplate="%{text}<extra>Oil Route Node</extra>",
+                    name="Oil Routes (Strait of Hormuz)",
+                )
             )
-        )
 
-        fig_geo.add_trace(
-            go.Scattergeo(
-                lat=pollution_points["lat"],
-                lon=pollution_points["lon"],
-                text=pollution_points["Hotspot"],
-                mode="markers",
-                marker=dict(size=np.clip(pollution_points["CO2_Proxy"] / 30000, 10, 28), color="darkgreen", opacity=0.7),
-                name="Pollution Hotspots",
+        if show_pollution:
+            fig_geo.add_trace(
+                go.Scattergeo(
+                    lat=pollution_points["lat"],
+                    lon=pollution_points["lon"],
+                    text=pollution_points["Hotspot"],
+                    mode="markers",
+                    marker=dict(
+                        size=np.clip(pollution_points["CO2_Proxy"] / 30000, 10, 28),
+                        color="darkgreen",
+                        opacity=0.75,
+                    ),
+                    customdata=pollution_points[["CO2_Proxy"]],
+                    hovertemplate="%{text}<br>CO2 proxy: %{customdata[0]:,.0f}<extra>Pollution Hotspot</extra>",
+                    name="Pollution Hotspots",
+                )
             )
-        )
 
         fig_geo.update_layout(
-            height=560,
+            height=620,
             geo=dict(
-                scope="asia",
-                projection_type="natural earth",
+                projection_type=projection_mode,
+                projection_rotation=dict(lon=rotation_lon, lat=rotation_lat),
+                projection_scale=globe_zoom,
                 showland=True,
                 landcolor="rgb(238, 236, 223)",
                 oceancolor="rgb(199, 224, 255)",
                 showocean=True,
-                lataxis=dict(range=[18, 40]),
-                lonaxis=dict(range=[44, 66]),
+                showcountries=show_country_borders,
+                countrycolor="rgba(90,90,90,0.45)",
+                coastlinecolor="rgba(70,70,70,0.5)",
             ),
             legend=dict(orientation="h", y=1.02),
+            margin=dict(l=10, r=10, t=40, b=10),
         )
         st.plotly_chart(fig_geo, width="stretch")
         st.caption(
-            "Map layers use region coordinates and intensity proxies derived from available dataset fields."
+            "Use projection, rotation, zoom, and layer controls to explore this as an interactive globe."
         )
 
     with tab_d:
