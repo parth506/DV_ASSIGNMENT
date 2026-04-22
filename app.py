@@ -345,6 +345,48 @@ def main() -> None:
     st.subheader("Dataset Snapshot")
     st.dataframe(dff.tail(8), width="stretch")
 
+    st.subheader("Analytics Report")
+    analysis_cols = [
+        "Brent_Oil_Close",
+        "SP500_Stock_Close",
+        "Gold_Close",
+        "Conflict_Intensity_Index",
+        "Inflation_Pressure_Idx",
+        "Estimated_CO2_Tonnes",
+    ]
+    report_df = dff[["Date", *analysis_cols]].dropna().copy()
+
+    if report_df.empty:
+        st.info("Not enough overlapping data to generate analytics report.")
+    else:
+        summary = report_df[analysis_cols].agg(["mean", "min", "max"]).T
+        summary.columns = ["Mean", "Min", "Max"]
+        summary = summary.round(3)
+
+        cor_oil_stock = report_df["Brent_Oil_Close"].corr(report_df["SP500_Stock_Close"])
+        cor_conf_oil = report_df["Conflict_Intensity_Index"].corr(report_df["Brent_Oil_Close"])
+        cor_conf_inf = report_df["Conflict_Intensity_Index"].corr(report_df["Inflation_Pressure_Idx"])
+
+        start_row = report_df.iloc[0]
+        end_row = report_df.iloc[-1]
+        oil_change_pct = (end_row["Brent_Oil_Close"] / start_row["Brent_Oil_Close"] - 1) * 100
+        stock_change_pct = (end_row["SP500_Stock_Close"] / start_row["SP500_Stock_Close"] - 1) * 100
+        conf_change_pct = (end_row["Conflict_Intensity_Index"] / start_row["Conflict_Intensity_Index"] - 1) * 100
+
+        r1, r2 = st.columns([1.2, 1])
+        with r1:
+            st.markdown("#### Key Findings")
+            st.markdown(f"- Oil vs Stock correlation: **{cor_oil_stock:.3f}**")
+            st.markdown(f"- Conflict vs Oil correlation: **{cor_conf_oil:.3f}**")
+            st.markdown(f"- Conflict vs Inflation correlation: **{cor_conf_inf:.3f}**")
+            st.markdown(f"- Brent Oil change over selected range: **{oil_change_pct:+.2f}%**")
+            st.markdown(f"- S&P 500 change over selected range: **{stock_change_pct:+.2f}%**")
+            st.markdown(f"- Conflict intensity change over selected range: **{conf_change_pct:+.2f}%**")
+
+        with r2:
+            st.markdown("#### Summary Statistics")
+            st.dataframe(summary, width="stretch")
+
     tab_a, tab_b, tab_c, tab_d, tab_e, tab_f, tab_g, tab_h, tab_i = st.tabs(
         [
             "A. Time-Series Correlation",
